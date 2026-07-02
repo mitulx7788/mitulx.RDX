@@ -1,0 +1,726 @@
+name: "RDP-ProAccess (APEX-Enhanced)"
+
+# ═══════════════════════════════════════════════════════════════════════════
+#  RDP-ProAccess — APEX-Enhanced Edition
+#  Rebuilt on APEX's 7-step spine with full ProRDP feature parity
+# ═══════════════════════════════════════════════════════════════════════════
+#  ⚡ Multi-instance matrix (1-10 parallel Windows runners)
+#  ⚡ CRD-first launch (raw code / full cmd / URL parsing) with PIN
+#  ⚡ RustDesk fallback (install, ports, screenshot to Gofile)
+#  ⚡ Tailscale mesh with bullet* device purge (API, single-instance)
+#  ⚡ Cycle/handoff engine (self-dispatch via actions:write)
+#  ⚡ APEX Kernel: timer OC, power, debloat, Defender off, RDP-UDP, Nagle, QoS
+#  ⚡ RAM-disk I/O, DPAPI purge structure, pristine ignition
+#  ⚡ Pre-flight gate → preflight.json
+#  ⚡ Zero-overhead session hold
+# ═══════════════════════════════════════════════════════════════════════════
+
+on:
+  workflow_dispatch:
+    inputs:
+      ts_tailnet:
+        description: "Tailscale tailnet (e.g. you@gmail.com)"
+        required: true
+      quick_test:
+        description: "Run 5-minute test"
+        type: boolean
+        default: false
+      runtime_minutes:
+        description: "Runtime (max 360; default 355 when not test)"
+        required: false
+        default: "355"
+      do_purge:
+        description: "Purge bullet* devices at start (single instance only)"
+        required: false
+        default: "true"
+      cycles:
+        description: "0=stop after this run; N=handoffs left incl this run"
+        required: false
+        default: "0"
+      rdp_count:
+        description: "How many RDP instances (1-10) [ignored if CRD provided]"
+        required: false
+        default: "1"
+      crd_code:
+        description: >-
+          Paste raw CRD code (4/0AV...), full PowerShell command, or text/URL
+          containing --code="4/...". If provided → single instance; CRD launches first.
+        required: false
+        default: ""
+      crd_pin:
+        description: "CRD PIN (6–12 digits). Used when launching CRD."
+        required: false
+        default: "123456"
+
+permissions:
+  contents: read
+  actions: write
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  # ═════════════════════════════════════════════════════════════════════════
+  # SETUP — Matrix builder (CRD forces single instance)
+  # ═════════════════════════════════════════════════════════════════════════
+  setup:
+    runs-on: ubuntu-latest
+    env:
+      CRD_CODE_INPUT: ${{ inputs.crd_code }}
+      RDP_COUNT_INPUT: ${{ inputs.rdp_count }}
+    outputs:
+      matrix: ${{ steps.mk.outputs.matrix }}
+      multi: ${{ steps.mk.outputs.multi }}
+    steps:
+      - id: mk
+        run: |
+          $crd = $env:CRD_CODE_INPUT.Trim()
+          if ($crd.Length -gt 0) {
+            $n = 1
+          } else {
+            $n = [int]$env:RDP_COUNT_INPUT
+            if ($n -lt 1) { $n = 1 }
+            if ($n -gt 10) { $n = 10 }
+          }
+          $inc = @()
+          for ($i = 1; $i -le $n; $i++) { $inc += @{ id = $i } }
+          $json = @{ include = $inc } | ConvertTo-Json -Compress
+          "matrix=$json" | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8
+          $multi = if ($n -gt 1) { '1' } else { '0' }
+          "multi=$multi" | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+  # ═════════════════════════════════════════════════════════════════════════
+  # RDP — Primary Windows job (7-step APEX spine + ProRDP features)
+  # ═════════════════════════════════════════════════════════════════════════
+  rdp:
+    needs: setup
+    runs-on: windows-latest
+    strategy:
+      matrix: ${{ fromJson(needs.setup.outputs.matrix) }}
+      max-parallel: 10
+    timeout-minutes: 360
+
+    env:
+      TS_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
+      TS_API_KEY: ${{ secrets.TAILSCALE_API_KEY }}
+      PASS: ${{ secrets.RDP_PASSWORD }}
+      TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TG_CHAT: ${{ secrets.TELEGRAM_CHAT_ID }}
+      RDP_USER: ProAccessVIP
+      TS_TAILNET: ${{ inputs.ts_tailnet }}
+      QUICK_TEST: ${{ inputs.quick_test }}
+      RUNTIME_INPUT: ${{ inputs.runtime_minutes }}
+      DO_PURGE: ${{ inputs.do_purge }}
+      CYCLES_INPUT: ${{ inputs.cycles }}
+      RDP_COUNT: ${{ inputs.rdp_count }}
+      CRD_CODE_RAW: ${{ inputs.crd_code }}
+      CRD_PIN: ${{ inputs.crd_pin }}
+      MATRIX_ID: ${{ matrix.id }}
+      MULTI_FLAG: ${{ needs.setup.outputs.multi }}
+
+    steps:
+      # ════════════════════════════════════════════════════════════════════
+      # STEP 1 — ⚡ APEX Downloader
+      # ════════════════════════════════════════════════════════════════════
+      - name: "⚡ APEX Downloader — aria2 parallel fetch"
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Path "C:\Setup\logs" -Force | Out-Null
+          Start-Transcript -Path "C:\Setup\logs\01_downloader.log" -Append
+          Write-Host "🚀 RDP-ProAccess APEX — INITIATING CORE..." -ForegroundColor Cyan
+
+          # ── CRD early flag ──
+          $crd = $env:CRD_CODE_RAW.Trim()
+          if ($crd.Length -gt 0) {
+            "CRD_ENABLED=1" | Out-File -Append $env:GITHUB_ENV
+            Write-Host "CRD_ENABLED=1 (single instance forced)"
+          } else {
+            "CRD_ENABLED=0" | Out-File -Append $env:GITHUB_ENV
+            Write-Host "CRD_ENABLED=0"
+          }
+
+          # ── Hostname + runtime decision ──
+          if ([int]$env:RDP_COUNT -gt 1 -and $env:CRD_ENABLED -ne '1') {
+            $hn = "bullet$($env:MATRIX_ID)"
+          } else {
+            $hn = "bullet"
+          }
+          "TS_HOSTNAME=$hn" | Out-File -Append $env:GITHUB_ENV
+
+          function Yes($v){ "$v" -match '^(?i:true|1|yes|on)$' }
+          function IntOr($v,$d){ if("$v" -match '^\d+$'){ [int]$v } else { [int]$d } }
+          $runtime = IntOr($env:RUNTIME_INPUT, 355)
+          if (Yes($env:QUICK_TEST)) { $runtime = 5 }
+          if (-not (Yes($env:QUICK_TEST)) -and $runtime -lt 6) { $runtime = 355 }
+          if ($runtime -gt 360) { $runtime = 355 }
+          "RUNTIME_MINUTES=$runtime" | Out-File -Append $env:GITHUB_ENV
+          Write-Host "Hostname: $hn  | Runtime: $runtime min"
+
+          # ── Install aria2 ──
+          choco install aria2 -y --no-progress --limit-output 2>&1 | Out-Null
+          $aria = (Get-Command aria2c.exe -ErrorAction SilentlyContinue).Source
+          if (-not $aria) { $aria = "C:\ProgramData\chocolatey\bin\aria2c.exe" }
+
+          function Download-Apex($url, $outDir, $outFile, $name) {
+              Write-Host "📥 [$name] → $url" -ForegroundColor Yellow
+              if (Test-Path $aria) {
+                  $a = @(
+                      "--dir=$outDir","--out=$outFile",
+                      "--max-connection-per-server=16","--split=16","--min-split-size=1M",
+                      "--max-tries=10","--retry-wait=3","--connect-timeout=15","--timeout=60",
+                      "--auto-file-renaming=false","--allow-overwrite=true",
+                      "--console-log-level=warn","--summary-interval=0",
+                      "--check-certificate=true","--http-accept-gzip=true",$url)
+                  for ($i=1; $i -le 3; $i++) {
+                      & $aria @a
+                      if ($LASTEXITCODE -eq 0 -and (Test-Path "$outDir\$outFile")) {
+                          $size = [math]::Round((Get-Item "$outDir\$outFile").Length/1MB,2)
+                          Write-Host "✅ [$name] OK ($size MB)" -ForegroundColor Green
+                          return
+                      }
+                      Write-Host "⚠️ [$name] aria2 try $i failed" -ForegroundColor Red
+                      Start-Sleep -Seconds 4
+                  }
+              }
+              Write-Host "🔁 [$name] BITS fallback..." -ForegroundColor Magenta
+              Start-BitsTransfer -Source $url -Destination "$outDir\$outFile" -ErrorAction Stop
+          }
+
+          Download-Apex "https://www.7-zip.org/a/7z2301-x64.exe" "C:\Setup" "7z.exe" "7-Zip"
+          Download-Apex "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi" "C:\Setup" "tailscale.msi" "Tailscale MSI"
+          Download-Apex "https://github.com/rustdesk/rustdesk/releases/download/1.3.1/rustdesk-1.3.1-x86_64.msi" "C:\Setup" "rustdesk.msi" "RustDesk MSI"
+          Download-Apex "https://dl.google.com/edgedl/chrome-remote-desktop/chromeremotedesktophost.msi" "C:\Setup" "crdhost.msi" "CRD Host MSI"
+
+          Write-Host "🚫 Killing sleep/hibernate/lockscreen..." -ForegroundColor Yellow
+          powercfg /change standby-timeout-ac 0
+          powercfg /change monitor-timeout-ac 0
+          powercfg /change hibernate-timeout-ac 0
+          powercfg /hibernate off
+          reg add "HKLM\Software\Policies\Microsoft\Windows\Personalization" /v NoLockScreen /t REG_DWORD /d 1 /f | Out-Null
+
+          Write-Host "⏰ NTP hard sync..." -ForegroundColor Yellow
+          w32tm /config /manualpeerlist:"time.cloudflare.com,0x8 pool.ntp.org,0x8" /syncfromflags:manual /reliable:yes /update | Out-Null
+          Restart-Service w32time -Force -ErrorAction SilentlyContinue
+          w32tm /resync /force | Out-Null
+          Stop-Transcript
+
+      # ════════════════════════════════════════════════════════════════════
+      # STEP 2 — 🛡️ APEX Kernel
+      # ════════════════════════════════════════════════════════════════════
+      - name: "🛡️ APEX Kernel — Overclock / Nagle Demolition / Safe QoS"
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          New-Item -ItemType Directory -Path "C:\Setup\logs" -Force -ErrorAction SilentlyContinue | Out-Null
+          Start-Transcript -Path "C:\Setup\logs\02_kernel.log" -Append
+
+          Write-Host "⏱️ Overclocking System Timer to 0.5ms..." -ForegroundColor Cyan
+          $TimerCode = 'using System; using System.Runtime.InteropServices; public class TimerRes { [DllImport("ntdll.dll", SetLastError = true)] public static extern int NtSetTimerResolution(uint DesiredResolution, bool SetResolution, out uint CurrentResolution); }'
+          Add-Type -TypeDefinition $TimerCode
+          [TimerRes]::NtSetTimerResolution(5000, $true, [ref]0) | Out-Null
+
+          Write-Host "🔥 Safe Performance Activation + killing Core Parking..." -ForegroundColor Cyan
+          powercfg -duplicatescheme e9a42b02-d5df-448d-aa00-03f14749eb61 | Out-Null
+          $schemeStr = powercfg -list | Select-String "e9a42b02-d5df-448d-aa00-03f14749eb61" | Out-String
+          if ($schemeStr -match "([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})") {
+              powercfg -setactive $Matches[1]
+          } else {
+              powercfg -setactive 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c
+          }
+          powercfg -setacvalueindex SCHEME_CURRENT SUB_PROCESSOR PROCTHROTTLEMIN 100
+          powercfg -setacvalueindex SCHEME_CURRENT SUB_PROCESSOR PROCTHROTTLEMAX 100
+          powercfg -setacvalueindex SCHEME_CURRENT SUB_PROCESSOR PERFBOOSTMODE 2
+          powercfg -setacvalueindex SCHEME_CURRENT SUB_PROCESSOR CPMINCORES 100
+          powercfg -setacvalueindex SCHEME_CURRENT SUB_PROCESSOR CPMAXCORES 100
+          powercfg -setacvalueindex SCHEME_CURRENT SUB_PROCESSOR IDLEDISABLE 1
+          powercfg -setacvalueindex SCHEME_CURRENT SUB_PCIEXPRESS ASPM 0
+          powercfg -setactive SCHEME_CURRENT
+
+          $Bloat = @("wuauserv","DoSvc","SysMain","DiagTrack","WSearch","BITS","MapsBroker","EdgeUpdate","Spooler","WerSvc","RetailDemo","XblAuthManager","XblGameSave")
+          foreach ($s in $Bloat) {
+              Stop-Service -Name $s -Force -ErrorAction SilentlyContinue
+              Set-Service -Name $s -StartupType Disabled -ErrorAction SilentlyContinue
+          }
+
+          Set-MpPreference -DisableRealtimeMonitoring $true -DisableIOAVProtection $true -DisableArchiveScanning $true -DisableBehaviorMonitoring $true -SubmitSamplesConsent 2 -Force -ErrorAction SilentlyContinue
+          Set-MpPreference -ExclusionPath "C:\","D:\" -Force -ErrorAction SilentlyContinue
+          reg add "HKLM\SOFTWARE\Policies\Microsoft\Windows Defender" /v DisableAntiSpyware /t REG_DWORD /d 1 /f | Out-Null
+
+          Write-Host "🖥️ RDP-over-UDP enabling..." -ForegroundColor Cyan
+          $rdpTcp = "HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp"
+          $tsCtrl = "HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server"
+          $tsClient = "HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services"
+          if (-not (Test-Path $tsClient)) { New-Item -Path $tsClient -Force | Out-Null }
+          Set-ItemProperty -Path $rdpTcp -Name "ColorDepth" -Value 5 -Type DWord -Force
+          Set-ItemProperty -Path $rdpTcp -Name "MinSendInterval" -Value 5 -Type DWord -Force
+          Set-ItemProperty -Path $rdpTcp -Name "fEnableWinStation" -Value 1 -Type DWord -Force
+          Set-ItemProperty -Path $tsClient -Name "SelectTransport" -Value 0 -Type DWord -Force
+          Set-ItemProperty -Path $tsClient -Name "fClientDisableUDP" -Value 0 -Type DWord -Force
+          Set-ItemProperty -Path $tsClient -Name "fServerDisableUDP" -Value 0 -Type DWord -Force
+          Set-ItemProperty -Path $tsCtrl -Name "KeepAliveEnable" -Value 1 -Type DWord -Force
+          Set-ItemProperty -Path $tsCtrl -Name "KeepAliveInterval" -Value 1 -Type DWord -Force
+          New-NetFirewallRule -DisplayName "RDP-UDP-3389" -Direction Inbound -LocalPort 3389 -Protocol UDP -Action Allow -ErrorAction SilentlyContinue | Out-Null
+
+          Write-Host "⚡ Demolishing Nagle's Algorithm & Forcing Immediate ACKs..." -ForegroundColor Cyan
+          $interfaces = Get-ChildItem "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces"
+          foreach ($iface in $interfaces) {
+              Set-ItemProperty -Path $iface.PSPath -Name "TcpAckFrequency" -Value 1 -Type DWord -Force -ErrorAction SilentlyContinue
+              Set-ItemProperty -Path $iface.PSPath -Name "TCPNoDelay" -Value 1 -Type DWord -Force -ErrorAction SilentlyContinue
+          }
+          Set-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\MSMQ\Parameters" -Name "TCPNoDelay" -Value 1 -Type DWord -Force -ErrorAction SilentlyContinue
+
+          Write-Host "🚦 Enabling Safe RDP QoS Enforcement..." -ForegroundColor Cyan
+          New-NetQosPolicy -Name "RDP-QoS-Global" -AppPathNameMatchCondition "svchost.exe" -DSCPAction 46 -NetworkProfile All -ErrorAction SilentlyContinue | Out-Null
+
+          Write-Host "🌐 Probing BBR2 → CUBIC..." -ForegroundColor Cyan
+          $chosenCC = "CUBIC"
+          try {
+              Set-NetTCPSetting -SettingName InternetCustom -CongestionProvider BBR2 -InitialRto 2000 -MinRto 300 -ErrorAction Stop
+              $chosenCC = "BBR2"
+              Write-Host "✅ BBR2 engaged" -ForegroundColor Green
+          } catch {
+              Set-NetTCPSetting -SettingName InternetCustom -CongestionProvider CUBIC -InitialRto 2000 -MinRto 300 -ErrorAction SilentlyContinue
+          }
+
+          Disable-NetAdapterChecksumOffload -Name "*" -TcpIPv4 -ErrorAction SilentlyContinue
+          Disable-NetAdapterLso -Name "*" -IPv4 -ErrorAction SilentlyContinue
+          Enable-NetAdapterRss -Name "*" -ErrorAction SilentlyContinue
+          Get-NetAdapterAdvancedProperty -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -match "Interrupt Moderation" } | ForEach-Object {
+              Set-NetAdapterAdvancedProperty -Name $_.Name -DisplayName $_.DisplayName -DisplayValue "Disabled" -ErrorAction SilentlyContinue
+          }
+
+          netsh int tcp set global autotuninglevel=experimental
+          netsh int tcp set global rss=enabled
+          netsh int tcp set global timestamps=enabled
+          netsh int tcp set global windowscaling=enabled
+          netsh int tcp set global sackopts=enabled
+          netsh int tcp set global ecncapability=enabled
+          netsh int tcp set global initialRto=2000
+
+          $afd = "HKLM:\SYSTEM\CurrentControlSet\Services\AFD\Parameters"
+          if (-not (Test-Path $afd)) { New-Item -Path $afd -Force | Out-Null }
+          Set-ItemProperty -Path $afd -Name "FastSendDatagramThreshold" -Value 1500 -Type DWord -Force
+          Set-ItemProperty -Path $afd -Name "DefaultReceiveWindow" -Value 1048576 -Type DWord -Force
+          Set-ItemProperty -Path $afd -Name "DefaultSendWindow" -Value 1048576 -Type DWord -Force
+          $tcpip = "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters"
+          Set-ItemProperty -Path $tcpip -Name "MaximumReassemblyHeaders" -Value 0xffff -Type DWord -Force
+          Set-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile" -Name "NetworkThrottlingIndex" -Value 0xffffffff -Force
+          Set-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile" -Name "SystemResponsiveness" -Value 0 -Force
+
+          $iface = Get-NetAdapter | Where-Object { $_.Status -eq 'Up' -and $_.Name -notmatch "Tailscale" } | Select-Object -First 1
+          if ($iface) { Set-DnsClientServerAddress -InterfaceIndex $iface.InterfaceIndex -ServerAddresses ("1.1.1.1","1.0.0.1") }
+
+          # ── RDP user creation (ProRDP user, APEX-grade secret) ──
+          if (-not $env:PASS) { Write-Error "RDP_PASSWORD secret missing"; exit 1 }
+          $u = $env:RDP_USER
+          $secPass = ConvertTo-SecureString $env:PASS -AsPlainText -Force
+          if (-not (Get-LocalUser -Name $u -ErrorAction SilentlyContinue)) {
+              New-LocalUser -Name $u -Password $secPass -Description "RDP-ProAccess Agent" -AccountNeverExpires -ErrorAction SilentlyContinue
+          } else {
+              Set-LocalUser -Name $u -Password $secPass -AccountNeverExpires -ErrorAction SilentlyContinue
+              Enable-LocalUser -Name $u -ErrorAction SilentlyContinue
+          }
+          Add-LocalGroupMember -Group "Administrators" -Member $u -ErrorAction SilentlyContinue
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member $u -ErrorAction SilentlyContinue
+          Set-ItemProperty -Path $tsCtrl -Name "fDenyTSConnections" -Value 0 -Force
+          Enable-NetFirewallRule -DisplayGroup "Remote Desktop" -ErrorAction SilentlyContinue
+          Write-Host "✅ RDP user '$u' ready." -ForegroundColor Green
+
+          Set-Content -Path "C:\Setup\cc_provider.txt" -Value $chosenCC
+          Stop-Transcript
+
+      # ════════════════════════════════════════════════════════════════════
+      # STEP 3 — 🌐 Tailscale & Login-IP Alert
+      # ════════════════════════════════════════════════════════════════════
+      - name: "🌐 Tailscale APEX & Login-IP Alert"
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          New-Item -ItemType Directory -Path "C:\Setup\logs" -Force -ErrorAction SilentlyContinue | Out-Null
+          Start-Transcript -Path "C:\Setup\logs\03_tailscale.log" -Append
+          if (-not $env:TS_KEY) { Write-Error "Missing TAILSCALE_AUTH_KEY secret"; exit 1 }
+
+          # ── Guarded bullet* device purge (single-instance only) ──
+          function Yes($v){ "$v" -match '^(?i:true|1|yes|on)$' }
+          if ($env:MULTI_FLAG -eq '0' -and (Yes($env:DO_PURGE))) {
+              Write-Host "🧹 Purging stale bullet* devices via Tailscale API..." -ForegroundColor Yellow
+              if (-not $env:TS_API_KEY) {
+                  Write-Warning "TAILSCALE_API_KEY secret missing — skipping purge"
+              } else {
+                  try {
+                      $auth = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes("$($env:TS_API_KEY):"))
+                      $tn = [uri]::EscapeDataString($env:TS_TAILNET)
+                      $list = Invoke-RestMethod -Uri "https://api.tailscale.com/api/v2/tailnet/$tn/devices" -Headers @{ Authorization = "Basic $auth" }
+                      foreach ($d in $list.devices) {
+                          if ($d.hostname -match '^bullet[0-9]*$') {
+                              Invoke-RestMethod -Method Delete -Uri "https://api.tailscale.com/api/v2/device/$($d.id)" -Headers @{ Authorization = "Basic $auth" } -ErrorAction SilentlyContinue
+                              Write-Host "  Deleted: $($d.hostname)"
+                          }
+                      }
+                      Write-Host "✅ Purge complete." -ForegroundColor Green
+                  } catch {
+                      Write-Host "⚠️ Purge warning: $($_.Exception.Message)" -ForegroundColor Yellow
+                  }
+              }
+          } else {
+              Write-Host "Purge skipped (multi-instance or disabled)."
+          }
+
+          # ── Install Tailscale ──
+          Write-Host "🌐 Installing Tailscale..." -ForegroundColor Cyan
+          Start-Process msiexec.exe -ArgumentList "/i","C:\Setup\tailscale.msi","/quiet","/norestart" -Wait
+          $env:Path = [System.Environment]::GetEnvironmentVariable("Path","Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path","User")
+          $tsPath = "C:\Program Files\Tailscale\tailscale.exe"
+          if (-not (Test-Path $tsPath)) { Write-Error "Tailscale not found after install"; exit 1 }
+
+          & $tsPath logout 2>$null | Out-Null
+          $hn = $env:TS_HOSTNAME
+          & $tsPath up --authkey="$($env:TS_KEY)" --hostname="$hn" --unattended --accept-routes --accept-dns=$false
+
+          $ip = ""; $timeout = 30
+          while (-not ($ip -match "^\d{1,3}(\.\d{1,3}){3}$") -and $timeout -gt 0) {
+              Start-Sleep -Seconds 1
+              $ip = (& $tsPath ip -4 | Out-String).Trim()
+              $timeout--
+          }
+          if (-not $ip) { Write-Error "CRITICAL: Tailscale IPv4 missing"; exit 1 }
+          "TAILSCALE_IP=$ip" | Out-File -Append $env:GITHUB_ENV
+          Write-Host "✅ Tailscale IP: $ip" -ForegroundColor Green
+
+          # ── MTU ──
+          $bestMtu = 1280
+          $tsAdapter = Get-NetAdapter | Where-Object { $_.InterfaceDescription -match "Tailscale" -or $_.Name -match "Tailscale" } | Select-Object -First 1
+          if ($tsAdapter) {
+              netsh interface ipv4 set subinterface "$($tsAdapter.Name)" mtu=$bestMtu store=persistent
+          }
+          Set-Content -Path "C:\Setup\mtu.txt" -Value $bestMtu
+
+          # ── ONE Telegram ping (with hostname for multi-instance) ──
+          $bootMsg = "🟢 *Login IP:* ``$ip`` | Host: ``$hn``"
+          if ($env:TG_TOKEN -and $env:TG_CHAT) {
+              try {
+                  Invoke-RestMethod -Uri "https://api.telegram.org/bot$($env:TG_TOKEN)/sendMessage" -Method Post -Body @{chat_id=$env:TG_CHAT; text=$bootMsg; parse_mode="Markdown"} -ErrorAction Stop | Out-Null
+                  Write-Host "✅ Telegram ping sent." -ForegroundColor Green
+              } catch {
+                  Write-Host "⚠️ Telegram ping failed: $($_.Exception.Message)" -ForegroundColor Yellow
+              }
+          } else {
+              Write-Host "Telegram secrets not set — skipping ping."
+          }
+          Stop-Transcript
+
+      # ════════════════════════════════════════════════════════════════════
+      # STEP 4 — 🧠 File Prep / RAM-Disk / CRD-First / RustDesk / Python
+      # ════════════════════════════════════════════════════════════════════
+      - name: "🧠 File Prep, RAM-Disk, CRD/RustDesk Launch & Python Libs"
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          New-Item -ItemType Directory -Path "C:\Setup\logs" -Force -ErrorAction SilentlyContinue | Out-Null
+          Start-Transcript -Path "C:\Setup\logs\04_fileprep.log" -Append
+
+          # ── Install 7-Zip (available for user during RDP session) ──
+          Start-Process "C:\Setup\7z.exe" -ArgumentList "/S" -Wait -ErrorAction SilentlyContinue
+
+          # ── RAM-Disk for TEMP/TMP ──
+          $ramDisk = "D:\ApexRamDisk"
+          if (-not (Test-Path "D:\")) { $ramDisk = "C:\Setup\ApexRamDisk" }
+          New-Item -ItemType Directory -Path "$ramDisk\Temp" -Force | Out-Null
+          [System.Environment]::SetEnvironmentVariable("TEMP", "$ramDisk\Temp", "Machine")
+          [System.Environment]::SetEnvironmentVariable("TMP", "$ramDisk\Temp", "Machine")
+          Write-Host "✅ RAM-disk: $ramDisk\Temp" -ForegroundColor Green
+
+          # ── DPAPI surgical purge (no-op if no pre-baked Chrome profile) ──
+          $profileDir = "C:\Setup\Profile_1\Default"
+          if (Test-Path $profileDir) {
+              Write-Host "🧹 Purging DPAPI machine locks from pre-baked profile..." -ForegroundColor Cyan
+              Remove-Item -Path "$profileDir\Extensions\*" -Recurse -Force -ErrorAction SilentlyContinue
+              Remove-Item -Path "$profileDir\Extension Rules\*" -Recurse -Force -ErrorAction SilentlyContinue
+              Remove-Item -Path "$profileDir\Extension State\*" -Recurse -Force -ErrorAction SilentlyContinue
+              Remove-Item -Path "$profileDir\Local Extension Settings\*" -Recurse -Force -ErrorAction SilentlyContinue
+          } else {
+              Write-Host "ℹ️ No pre-baked Chrome profile — DPAPI purge skipped." -ForegroundColor Gray
+          }
+
+          # ── Idle-sim + Timer overlay scripts (pristine ignition for RDP) ──
+          $sessMin = [int]$env:RUNTIME_MINUTES
+          $timer = "Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing; `$f = New-Object System.Windows.Forms.Form; `$f.TopMost=`$true; `$f.FormBorderStyle='None'; `$f.BackColor='Black'; `$f.Opacity=0.85; `$f.Size=New-Object Drawing.Size(110,25); `$f.StartPosition='Manual'; `$f.Location=New-Object Drawing.Point(10,10); `$l = New-Object System.Windows.Forms.Label; `$l.Dock='Fill'; `$l.ForeColor='Cyan'; `$l.Font=New-Object Drawing.Font('Consolas',14,[Drawing.FontStyle]::Bold); `$l.TextAlign='MiddleCenter'; `$f.Controls.Add(`$l); `$end = (Get-Date).AddMinutes($sessMin); `$t = New-Object System.Windows.Forms.Timer; `$t.Interval=1000; `$t.Add_Tick({ `$ts = New-TimeSpan -Start (Get-Date) -End `$end; if(`$ts.TotalSeconds -le 0){`$f.Close()} else {`$l.Text=`$ts.ToString('hh\:mm\:ss')} }); `$t.Start(); [Windows.Forms.Application]::Run(`$f)"
+          Set-Content -Path "C:\Setup\Timer.ps1" -Value $timer
+          Set-Content -Path "C:\Setup\Launcher.vbs" -Value 'CreateObject("Wscript.Shell").Run "powershell -NoProfile -ExecutionPolicy Bypass -File C:\Setup\Timer.ps1", 0, False'
+
+          $idle = "Add-Type -AssemblyName System.Windows.Forms; while(`$true) { `$p = [System.Windows.Forms.Cursor]::Position; [System.Windows.Forms.Cursor]::Position = New-Object System.Drawing.Point((`$p.X + 1), `$p.Y); Start-Sleep -Milliseconds 80; [System.Windows.Forms.Cursor]::Position = `$p; Start-Sleep -Seconds 45 }"
+          Set-Content -Path "C:\Setup\IdleSim.ps1" -Value $idle
+          Set-Content -Path "C:\Setup\IdleLauncher.vbs" -Value 'CreateObject("Wscript.Shell").Run "powershell -NoProfile -ExecutionPolicy Bypass -File C:\Setup\IdleSim.ps1", 0, False'
+
+          $bootPath = "C:\ProgramData\Microsoft\Windows\Start Menu\Programs\StartUp\Boot.bat"
+          $bootArr = @(
+              "@echo off",
+              "echo [RDP-ProAccess] Boot starting...",
+              "start `"`" wscript.exe `"C:\Setup\Launcher.vbs`"",
+              "start `"`" wscript.exe `"C:\Setup\IdleLauncher.vbs`""
+          )
+          $bootArr | Set-Content -Path $bootPath
+          Write-Host "✅ Boot scripts (timer + idle-sim) created." -ForegroundColor Green
+
+          # ════════════════════════════════════════════════════════════════
+          # CRD-FIRST LAUNCH (when crd_code is present)
+          # ════════════════════════════════════════════════════════════════
+          if ($env:CRD_ENABLED -eq '1') {
+              Write-Host "🔌 CRD mode — launching Chrome Remote Desktop first..." -ForegroundColor Cyan
+
+              # Install CRD host
+              $exe = "${Env:PROGRAMFILES(X86)}\Google\Chrome Remote Desktop\CurrentVersion\remoting_start_host.exe"
+              if (-not (Test-Path $exe)) {
+                  Write-Host "Installing CRD host from pre-downloaded MSI..."
+                  Start-Process msiexec.exe -ArgumentList "/i","C:\Setup\crdhost.msi","/quiet","/norestart" -Wait
+              } else {
+                  Write-Host "CRD host already installed."
+              }
+
+              # Parse CRD code (raw 4/... / full command / URL with --code=)
+              $raw = $env:CRD_CODE_RAW.Trim()
+              $pin = $env:CRD_PIN.Trim()
+              if ($pin -notmatch '^\d{6,12}$') { Write-Error "crd_pin must be 6-12 digits."; exit 1 }
+
+              $starter = "${Env:PROGRAMFILES(X86)}\Google\Chrome Remote Desktop\CurrentVersion\remoting_start_host.exe"
+              if (-not (Test-Path $starter)) { Write-Error "remoting_start_host.exe not found."; exit 1 }
+
+              $isFull = $false; $code = $null
+              if ($raw -match 'remoting_start_host\.exe') { $isFull = $true }
+              if ($raw -match '--code\s*=\s*"?([^"\s]+)') {
+                  $code = ([regex]::Match($raw,'--code\s*=\s*"?([^"\s]+)')).Groups[1].Value
+              } elseif ($raw -match '^4\/') {
+                  $code = $raw
+              }
+
+              if ($code) {
+                  $redir = "https://remotedesktop.google.com/_/oauthredirect"
+                  $name  = $Env:COMPUTERNAME
+                  $crdArgs = @("--code=""$code""","--redirect-url=""$redir""","--name=""$name""","--pin=""$pin""")
+                  Start-Process -FilePath $starter -ArgumentList $crdArgs
+                  Write-Host "✅ CRD launched with extracted code." -ForegroundColor Green
+              } elseif ($isFull) {
+                  $tmp = "$env:TEMP\crd_full.ps1"
+                  Set-Content -Path $tmp -Value $raw -Encoding UTF8
+                  powershell -ExecutionPolicy Bypass -File $tmp
+                  Write-Host "✅ CRD launched via full command." -ForegroundColor Green
+              } else {
+                  Write-Error "Could not detect CRD code. Provide raw code (4/...), full command, or string containing --code=""4/..."""
+                  exit 1
+              }
+
+              # Wait for CRD service registration
+              $svcName = "Chrome Remote Desktop Service"
+              $deadline = (Get-Date).AddSeconds(60)
+              $ok = $false
+              while ((Get-Date) -lt $deadline) {
+                  $svc = Get-Service -Name $svcName -ErrorAction SilentlyContinue
+                  if ($svc -and $svc.Status -in 'Running','StartPending') { $ok = $true; break }
+                  Start-Sleep -Seconds 3
+              }
+              if ($ok) { Write-Host "✅ [$svcName] running." -ForegroundColor Green }
+              else { Write-Warning "[$svcName] not running yet." }
+
+              # Dump recent CRD logs
+              $logDir = "$env:ProgramData\Google\Chrome Remote Desktop"
+              if (Test-Path $logDir) {
+                  Get-ChildItem $logDir -Filter "host*.log" | Sort-Object LastWriteTime -Descending | Select-Object -First 2 | ForEach-Object {
+                      Write-Host "----- LOG: $($_.FullName) -----"
+                      Get-Content $_.FullName -Tail 50
+                  }
+              }
+          }
+
+          # ════════════════════════════════════════════════════════════════
+          # RUSTDESK (always installed as fallback / secondary access)
+          # ════════════════════════════════════════════════════════════════
+          Write-Host "🖥️ Installing RustDesk..." -ForegroundColor Cyan
+          $rdExe = "C:\Program Files\RustDesk\rustdesk.exe"
+          if (-not (Test-Path $rdExe)) {
+              Start-Process msiexec.exe -ArgumentList "/i","C:\Setup\rustdesk.msi","/quiet","/norestart" -Wait
+          }
+          if (-not (Test-Path $rdExe)) {
+              Write-Host "MSI failed, trying winget..."
+              winget install --id RustDesk.RustDesk -e --silent --accept-package-agreements --accept-source-agreements --disable-interactivity 2>$null
+          }
+          if (Test-Path $rdExe) {
+              Write-Host "✅ RustDesk installed." -ForegroundColor Green
+
+              # Open RustDesk ports (TCP 21115-21119, UDP 21116)
+              for ($p=21115; $p -le 21119; $p++) {
+                  $name = "APP-PORT-TCP-$p"
+                  netsh advfirewall firewall delete rule name=$name 2>$null
+                  netsh advfirewall firewall add rule name=$name dir=in action=allow protocol=TCP localport=$p
+              }
+              $udpName = "APP-PORT-UDP-21116"
+              netsh advfirewall firewall delete rule name=$udpName 2>$null
+              netsh advfirewall firewall add rule name=$udpName dir=in action=allow protocol=UDP localport=21116
+              Write-Host "✅ RustDesk ports opened." -ForegroundColor Green
+
+              # Launch RustDesk foreground
+              Start-Process -FilePath $rdExe -ErrorAction SilentlyContinue
+              Start-Sleep -Seconds 5
+
+              # Screenshot to Gofile
+              $screenshotPath = "$env:TEMP\rustdesk_$($env:MATRIX_ID).png"
+              Add-Type -AssemblyName System.Windows.Forms
+              Add-Type -AssemblyName System.Drawing
+              $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+              $bitmap = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height
+              $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+              $graphics.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
+              $bitmap.Save($screenshotPath, [System.Drawing.Imaging.ImageFormat]::Png)
+              $graphics.Dispose(); $bitmap.Dispose()
+
+              try {
+                  $curlResult = curl.exe -s -F "file=@$screenshotPath" https://store1.gofile.io/uploadFile
+                  $json = $curlResult | ConvertFrom-Json
+                  if ($json.status -eq "ok") {
+                      "SCREENSHOT_URL=$($json.data.downloadPage)" | Out-File -Append $env:GITHUB_ENV
+                      Write-Host "✅ Screenshot uploaded: $($json.data.downloadPage)" -ForegroundColor Green
+                  }
+              } catch {
+                  Write-Host "⚠️ Screenshot upload failed: $($_.Exception.Message)" -ForegroundColor Yellow
+              }
+          } else {
+              Write-Warning "RustDesk not found after install attempt."
+          }
+
+          # ════════════════════════════════════════════════════════════════
+          # PYTHON LIBS (pyautogui / pynput / pillow)
+          # ════════════════════════════════════════════════════════════════
+          Write-Host "🐍 Installing Python libs..." -ForegroundColor Cyan
+          try {
+              python -m pip install --upgrade pip 2>$null
+              python -m pip install --force-reinstall pyautogui pynput pillow 2>$null
+              python -c "import pyautogui, pynput, PIL; print('Python libs OK')"
+              Write-Host "✅ Python libs installed." -ForegroundColor Green
+          } catch {
+              Write-Host "⚠️ Python lib install warning: $($_.Exception.Message)" -ForegroundColor Yellow
+          }
+          Stop-Transcript
+
+      # ════════════════════════════════════════════════════════════════════
+      # STEP 5 — ✅ Pre-flight Verification Gate
+      # ════════════════════════════════════════════════════════════════════
+      - name: "✅ APEX Pre-flight Gate"
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          New-Item -ItemType Directory -Path "C:\Setup\logs" -Force -ErrorAction SilentlyContinue | Out-Null
+          Start-Transcript -Path "C:\Setup\logs\05_preflight.log" -Append
+          Write-Host "🔍 Pre-flight verification..." -ForegroundColor Cyan
+
+          $checks = [ordered]@{}
+          $svc = Get-Service -Name TermService -ErrorAction SilentlyContinue
+          $checks["TermService"] = ($svc.Status -eq 'Running')
+          $checks["RDP-TCP-3389"] = ((Get-NetTCPConnection -LocalPort 3389 -State Listen -ErrorAction SilentlyContinue) -ne $null)
+          $tsPath = "C:\Program Files\Tailscale\tailscale.exe"
+          $tsIp = (& $tsPath ip -4 2>$null | Out-String).Trim()
+          $checks["Tailscale-IP"] = ($tsIp -match "^\d{1,3}(\.\d{1,3}){3}$")
+          $checks["Internet-CF"] = (Test-Connection -ComputerName "1.1.1.1" -Count 2 -Quiet -ErrorAction SilentlyContinue)
+
+          # ProRDP extensions: CRD / RustDesk checks
+          if ($env:CRD_ENABLED -eq '1') {
+              $crdSvc = Get-Service -Name "Chrome Remote Desktop Service" -ErrorAction SilentlyContinue
+              $checks["CRD-Service"] = ($crdSvc -and $crdSvc.Status -in 'Running','StartPending')
+          }
+          $rdProc = Get-Process -Name "rustdesk" -ErrorAction SilentlyContinue
+          $checks["RustDesk-Process"] = ($rdProc -ne $null)
+
+          $allOk = $true
+          foreach ($k in $checks.Keys) {
+              if ($checks[$k]) { Write-Host "  ✅ $k" -ForegroundColor Green }
+              else { Write-Host "  ❌ $k" -ForegroundColor Red; $allOk = $false }
+          }
+          if ($allOk) { Write-Host "🎯 ALL SYSTEMS GREEN" -ForegroundColor Green }
+          else { Write-Host "⚠️ Pre-flight degraded — continuing" -ForegroundColor Yellow }
+
+          $checks | ConvertTo-Json | Set-Content "C:\Setup\preflight.json"
+          Stop-Transcript
+
+      # ════════════════════════════════════════════════════════════════════
+      # STEP 6 — ⏳ Session Hold + Cycle Handoff
+      # ════════════════════════════════════════════════════════════════════
+      - name: "⏳ APEX Session Hold + Cycle Handoff"
+        if: always()
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          New-Item -ItemType Directory -Path "C:\Setup\logs" -Force -ErrorAction SilentlyContinue | Out-Null
+          Start-Transcript -Path "C:\Setup\logs\06_session_hold.log" -Append -ErrorAction SilentlyContinue
+          $sessMin = [int]$env:RUNTIME_MINUTES
+
+          if (-not $env:TAILSCALE_IP) {
+              Write-Warning "Tailscale IP not set — skipping session hold and handoff."
+              Stop-Transcript -ErrorAction SilentlyContinue
+              exit 0
+          }
+
+          Write-Host "🚀 RDP-ProAccess APEX ACTIVE — Holding session for $sessMin minutes." -ForegroundColor Cyan
+          Write-Host "   Host: $($env:TS_HOSTNAME) | CRD: $([int]($env:CRD_ENABLED -eq '1')) | RustDesk URL: $env:SCREENSHOT_URL"
+
+          $start = Get-Date
+          while ($true) {
+              $elapsedMin = (New-TimeSpan -Start $start -End (Get-Date)).TotalMinutes
+              if ($elapsedMin -ge ($sessMin - 5)) { break }
+              Start-Sleep -Seconds 60
+          }
+
+          Write-Host "🏁 Session duration complete. Evaluating handoff..." -ForegroundColor Green
+
+          # ── Cycle / Handoff (self-dispatch to same workflow) ──
+          $cycles = [int]$env:CYCLES_INPUT
+          if ($cycles -gt 0) {
+              $next = $cycles - 1
+              Write-Host "🔄 Dispatching next run with cycles=$next..." -ForegroundColor Cyan
+
+              # Parse workflow filename from workflow_ref for self-dispatch
+              $ref = "${{ github.workflow_ref }}"
+              $filename = ($ref -split '/')[-1]
+              $filename = ($filename -split '@')[0]
+              if (-not $filename) { $filename = "rdp-proaccess-apex.yml" }
+
+              $url = "https://api.github.com/repos/${{ github.repository }}/actions/workflows/$filename/dispatches"
+              $hdr = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = "application/vnd.github+json" }
+              $payload = @{
+                  ts_tailnet      = $env:TS_TAILNET
+                  quick_test      = $env:QUICK_TEST
+                  runtime_minutes = $env:RUNTIME_INPUT
+                  do_purge        = $env:DO_PURGE
+                  cycles          = "$next"
+                  rdp_count       = $env:RDP_COUNT
+                  crd_code        = $env:CRD_CODE_RAW
+                  crd_pin         = $env:CRD_PIN
+              }
+              $body = @{ ref="${{ github.ref_name }}"; inputs=$payload } | ConvertTo-Json -Depth 20
+              try {
+                  Invoke-RestMethod -Method POST -Uri $url -Headers $hdr -Body $body -ContentType "application/json" | Out-Null
+                  Write-Host "✅ Self-dispatched with cycles=$next" -ForegroundColor Green
+              } catch {
+                  Write-Error "Self-dispatch failed: $($_.Exception.Message)"
+              }
+          } else {
+              Write-Host "No cycles configured. Session complete." -ForegroundColor Green
+          }
+          Stop-Transcript -ErrorAction SilentlyContinue
+
+      # ════════════════════════════════════════════════════════════════════
+      # STEP 7 — 📦 Upload Logs
+      # ════════════════════════════════════════════════════════════════════
+      - name: "📦 Upload APEX logs"
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: prordp-logs-${{ github.run_id }}-m${{ matrix.id }}
+          path: |
+            C:\Setup\logs\*.log
+            C:\Setup\preflight.json
+            C:\Setup\cc_provider.txt
+            C:\Setup\mtu.txt
+          retention-days: 7
+          if-no-files-found: warn
